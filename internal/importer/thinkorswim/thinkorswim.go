@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"tale-of-the-tape/internal/positions"
+	"tale-of-the-tape/internal/risk"
 )
 
 type Rejected struct {
@@ -20,6 +21,7 @@ type Rejected struct {
 	Raw    []string `json:"raw"`
 }
 type Result struct {
+	Orders     []risk.Order          `json:"orders"`
 	Account    string                `json:"account"`
 	Executions []positions.Execution `json:"-"`
 	Accepted   int                   `json:"accepted"`
@@ -139,6 +141,7 @@ func Parse(data []byte, loc *time.Location) Result {
 	if out.Accepted == 0 {
 		out.Warnings = append(out.Warnings, "No supported Thinkorswim TRD equity rows were found.")
 	}
+	out.Orders = ParseOrders(data, loc, out.Account)
 	return out
 }
 func parseTime(date, clock string, loc *time.Location) (time.Time, error) {

@@ -17,9 +17,11 @@ import (
 
 	"tale-of-the-tape/internal/importer/thinkorswim"
 	"tale-of-the-tape/internal/positions"
+	"tale-of-the-tape/internal/risk"
 )
 
 type Preview struct {
+	Orders     []risk.Order           `json:"orders"`
 	SHA256     string                 `json:"sha256"`
 	Files      int                    `json:"files"`
 	Account    string                 `json:"account"`
@@ -85,6 +87,14 @@ func ParseBytes(name string, b []byte, loc *time.Location) (Preview, error) {
 	syms := map[string]bool{}
 	for _, k := range keys {
 		r := thinkorswim.Parse(files[k], loc)
+		for _, order := range r.Orders {
+			order.SourceFile = k
+			order.SourceSHA = fmt.Sprintf("%x", sha256.Sum256(files[k]))
+			p.Orders = append(p.Orders, order)
+			if order.Warning != "" {
+				p.Warnings = append(p.Warnings, fmt.Sprintf("%s row %d: %s", k, order.SourceRow, order.Warning))
+			}
+		}
 		if broker, ok := parseBrokerPnL(k, files[k]); ok {
 			p.BrokerPnL = append(p.BrokerPnL, broker)
 		}

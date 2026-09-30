@@ -13,3 +13,10 @@
   data as permission to delete tags or journal data.
 - Prefer identity-preserving updates. Invalidate or replace only records whose
   underlying execution membership actually changed.
+
+## Public repository privacy
+
+- Treat all tracked and unignored files as public. Use wholly synthetic fixtures,
+  never actual broker rows, account identifiers, trading results or journal text.
+- Keep private statements, analysis, screenshots and databases in ignored local
+  directories. Do not print private page contents or credentials in test logs.

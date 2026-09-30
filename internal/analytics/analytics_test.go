@@ -72,3 +72,52 @@ func TestStudentTCDF(t *testing.T) {
 		t.Fatalf("CDF(0)=%g", got)
 	}
 }
+
+func TestSQNUsesRiskAndCountsCoverage(t *testing.T) {
+	small, large, zero, negative := int64(100*positions.Scale), int64(200*positions.Scale), int64(0), int64(-1)
+	var trades []positions.RoundTrip
+	for i := 0; i < 15; i++ {
+		trades = append(trades, positions.RoundTrip{Net: 200 * positions.Scale, InitialRisk: &small}, positions.RoundTrip{Net: -100 * positions.Scale, InitialRisk: &large})
+	}
+	s := Calculate(trades, .01, 30)
+	// Fifteen +2R and fifteen -0.5R trades: mean=.75, sample SD=1.25*sqrt(30/29).
+	want := .6 * math.Sqrt(29)
+	if s.SystemQualityNumber == nil || math.Abs(*s.SystemQualityNumber-want) > 1e-10 {
+		t.Fatalf("SQN=%v want %v", s.SystemQualityNumber, want)
+	}
+	if s.DollarPnLQualityNumber == nil || math.Abs(*s.SystemQualityNumber-*s.DollarPnLQualityNumber) < .1 {
+		t.Fatal("R and dollar scores must differ")
+	}
+	base := *s.SystemQualityNumber
+	for _, risk := range []*int64{nil, &zero, &negative} {
+		trades = append(trades, positions.RoundTrip{Net: 999 * positions.Scale, InitialRisk: risk})
+	}
+	s = Calculate(trades, .01, 30)
+	if s.SQNRiskTrades != 30 || s.SQNMissingRiskTrades != 3 || *s.SystemQualityNumber != base || s.Total != 33 {
+		t.Fatalf("coverage %+v", s)
+	}
+}
+func TestSQNInsufficientAndConstantRiskReturns(t *testing.T) {
+	risk := int64(100 * positions.Scale)
+	trades := make([]positions.RoundTrip, 30)
+	for i := range trades {
+		trades[i] = positions.RoundTrip{Net: 100 * positions.Scale, InitialRisk: &risk}
+	}
+	if s := Calculate(trades, .01, 30); s.SystemQualityNumber != nil {
+		t.Fatal("zero variance must be unavailable")
+	}
+	trades[0].Net = -100 * positions.Scale
+	if s := Calculate(trades[:29], .01, 30); s.SystemQualityNumber != nil || s.SQNRiskTrades != 29 {
+		t.Fatal("requires 30 risk observations")
+	}
+	s := Calculate(trades, .01, 30)
+	if s.SystemQualityNumber == nil || math.Abs(*s.SystemQualityNumber-*s.DollarPnLQualityNumber) > 1e-10 {
+		t.Fatal("constant risk should match dollar ratio")
+	}
+	for i := range trades {
+		trades[i].InitialRisk = nil
+	}
+	if s := Calculate(trades, .01, 30); s.SystemQualityNumber != nil || s.DollarPnLQualityNumber == nil {
+		t.Fatal("must not substitute dollar SQN for missing risk")
+	}
+}

@@ -71,6 +71,7 @@ func (s *Server) Handler() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("/api/v1/health", s.health)
 	m.HandleFunc("/api/v1/settings", s.settings)
+	m.HandleFunc("/api/v1/book", s.book)
 	m.HandleFunc("/api/v1/imports/preview", s.preview)
 	m.HandleFunc("/api/v1/imports/commit", s.commit)
 	m.HandleFunc("/api/v1/imports", s.imports)
@@ -80,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("/api/v1/tags", s.tags)
 	m.HandleFunc("/api/v1/tags/", s.tag)
 	m.HandleFunc("/api/v1/analytics/summary", s.summary)
+	m.HandleFunc("/api/v1/analytics/r-review", s.rReview)
 	m.HandleFunc("/api/v1/analytics/equity", s.equity)
 	m.HandleFunc("/api/v1/analytics/risk", s.riskAnalytics)
 	m.HandleFunc("/api/v1/analytics/breakdowns", s.breakdowns)
@@ -238,7 +240,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.previews[p.SHA256] = p
 	s.mu.Unlock()
-	jsonOut(w, map[string]any{"token": p.SHA256, "files": p.Files, "account": p.Account, "accepted_rows": p.Accepted, "skipped_rows": p.Skipped, "rejected_rows": p.Rejected, "symbols": p.Symbols, "warnings": p.Warnings, "start": p.Start, "end": p.End})
+	jsonOut(w, map[string]any{"token": p.SHA256, "files": p.Files, "account": p.Account, "order_observations": len(p.Orders), "accepted_rows": p.Accepted, "skipped_rows": p.Skipped, "rejected_rows": p.Rejected, "symbols": p.Symbols, "warnings": p.Warnings, "start": p.Start, "end": p.End})
 }
 func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
@@ -264,7 +266,7 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	for i, v := range p.Rejected {
 		rej[i] = strings.Join(v.Raw, ",") + ": " + v.Reason
 	}
-	id, n, e := s.store.Commit(r.Context(), p.SHA256, in.Filename, p.Executions, rej)
+	id, n, e := s.store.Commit(r.Context(), p.SHA256, in.Filename, p.Executions, rej, p.Orders)
 	if e != nil {
 		bad(w, "commit_failed", e.Error(), 500)
 		return
@@ -357,6 +359,9 @@ func (s *Server) filteredTrades(r *http.Request) ([]storage.Trade, error) {
 		return nil, err
 	}
 	q := r.URL.Query()
+	if err := validateReviewFilters(q); err != nil {
+		return nil, err
+	}
 	loc, _ := time.LoadLocation(s.cfg.App.Timezone)
 	tags := strings.FieldsFunc(strings.ToLower(q.Get("tag")), func(r rune) bool { return r == ',' })
 	tagMode := strings.ToLower(q.Get("tag_mode"))
@@ -365,6 +370,9 @@ func (s *Server) filteredTrades(r *http.Request) ([]storage.Trade, error) {
 	}
 	var out []storage.Trade
 	for _, trade := range trades {
+		if !matchesReviewFilters(trade, q) {
+			continue
+		}
 		if value := q.Get("account"); value != "" && value != trade.Account {
 			continue
 		}
@@ -497,10 +505,15 @@ func (s *Server) trade(w http.ResponseWriter, r *http.Request) {
 		bad(w, "not_found", "Trade not found.", 404)
 		return
 	}
+	orders, err := s.store.TradeOrders(r.Context(), t)
+	if err != nil {
+		bad(w, "order_history_failed", err.Error(), 500)
+		return
+	}
 	x, _ := s.store.Excursion(r.Context(), id)
 	loc, _ := time.LoadLocation(s.cfg.App.Timezone)
 	tradingDay := time.UnixMicro(t.ExitAt).In(loc).Format("2006-01-02")
-	jsonOut(w, map[string]any{"trade": t, "executions": xs, "excursion": x, "trading_day": tradingDay, "timezone": s.cfg.App.Timezone, "polygon_charts_url": s.cfg.Chart.PolygonChartsURL, "massive_status": map[bool]string{true: "configured", false: "Massive API key not configured"}[s.cfg.Massive.APIKey != ""]})
+	jsonOut(w, map[string]any{"trade": t, "orders": orders, "executions": xs, "excursion": x, "trading_day": tradingDay, "timezone": s.cfg.App.Timezone, "polygon_charts_url": s.cfg.Chart.PolygonChartsURL, "massive_status": map[bool]string{true: "configured", false: "Massive API key not configured"}[s.cfg.Massive.APIKey != ""]})
 }
 func (s *Server) bulkTradeTags(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -1051,6 +1064,13 @@ func (s *Server) removeTradeTag(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, map[string]bool{"ok": true})
 }
+func initialRiskForAnalytics(t storage.Trade) *int64 {
+	if t.InitialRisk == nil || t.InitialRisk.Status != "reconstructed" {
+		return nil
+	}
+	return t.InitialRisk.Dollars
+}
+
 func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	ts, e := s.filteredTrades(r)
 	if e != nil {
@@ -1060,7 +1080,7 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 	rr := make([]positions.RoundTrip, len(ts))
 	for i := range ts {
 		t := ts[len(ts)-1-i] // storage lists newest first; analytics paths are chronological.
-		rr[i] = positions.RoundTrip{Entry: time.UnixMicro(t.EntryAt), Exit: time.UnixMicro(t.ExitAt), Entered: t.Entered, Exited: t.Exited, Net: t.Net, Gross: t.Gross, Commissions: t.Commissions, Fees: t.Fees}
+		rr[i] = positions.RoundTrip{InitialRisk: initialRiskForAnalytics(t), Entry: time.UnixMicro(t.EntryAt), Exit: time.UnixMicro(t.ExitAt), Entered: t.Entered, Exited: t.Exited, Net: t.Net, Gross: t.Gross, Commissions: t.Commissions, Fees: t.Fees}
 	}
 	summary := analytics.Calculate(rr, s.cfg.Import.ScratchTolerance, s.cfg.Analytics.KellyMinimumSample)
 	s.enrichSummary(r.Context(), &summary, ts)
@@ -1297,6 +1317,8 @@ func (s *Server) riskAnalytics(w http.ResponseWriter, r *http.Request) {
 }
 
 type breakdown struct {
+	TagID   int64             `json:"tag_id,omitempty"`
+	RReview analytics.RReview `json:"r_review"`
 	Name    string            `json:"name"`
 	Summary analytics.Summary `json:"summary"`
 }
@@ -1333,10 +1355,10 @@ func (s *Server) breakdowns(w http.ResponseWriter, r *http.Request) {
 			add("holding_time", "60m+")
 		}
 		if len(t.Tags) == 0 {
-			add("tag", "Untagged")
+			add("tag", "untagged")
 		}
 		for _, tag := range t.Tags {
-			add("tag", tag.Name)
+			add("tag", strconv.FormatInt(tag.ID, 10))
 		}
 	}
 	out := map[string][]breakdown{}
@@ -1344,11 +1366,25 @@ func (s *Server) breakdowns(w http.ResponseWriter, r *http.Request) {
 		for name, cohort := range buckets {
 			rs := make([]positions.RoundTrip, len(cohort))
 			for i, trade := range cohort {
-				rs[i] = positions.RoundTrip{Entry: time.UnixMicro(trade.EntryAt), Exit: time.UnixMicro(trade.ExitAt), Entered: trade.Entered, Exited: trade.Exited, Net: trade.Net, Gross: trade.Gross, Commissions: trade.Commissions, Fees: trade.Fees}
+				rs[i] = positions.RoundTrip{InitialRisk: initialRiskForAnalytics(trade), Entry: time.UnixMicro(trade.EntryAt), Exit: time.UnixMicro(trade.ExitAt), Entered: trade.Entered, Exited: trade.Exited, Net: trade.Net, Gross: trade.Gross, Commissions: trade.Commissions, Fees: trade.Fees}
 			}
 			summary := analytics.Calculate(rs, s.cfg.Import.ScratchTolerance, s.cfg.Analytics.KellyMinimumSample)
 			s.enrichSummary(r.Context(), &summary, cohort)
-			out[kind] = append(out[kind], breakdown{Name: name, Summary: summary})
+			item := breakdown{Name: name, Summary: summary, RReview: reviewForTrades(cohort, loc)}
+			if kind == "tag" {
+				if name == "untagged" {
+					item.Name = "Untagged"
+				} else {
+					item.TagID, _ = strconv.ParseInt(name, 10, 64)
+					for _, tag := range cohort[0].Tags {
+						if tag.ID == item.TagID {
+							item.Name = tag.Name
+							break
+						}
+					}
+				}
+			}
+			out[kind] = append(out[kind], item)
 		}
 		// Stable API output makes comparisons and tests deterministic.
 		slices.SortFunc(out[kind], func(a, b breakdown) int { return strings.Compare(a.Name, b.Name) })

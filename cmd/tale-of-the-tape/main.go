@@ -79,7 +79,7 @@ func run() error {
 		}
 		fmt.Printf("%s: http://%s\n", cfg.App.Name, cfg.App.Addr)
 		return server.New(cfg, st).Serve(ctx)
-	case "import":
+	case "import", "backfill-risk":
 		if *file == "" {
 			return fmt.Errorf("import -file is required")
 		}
@@ -88,11 +88,18 @@ func run() error {
 		if e != nil {
 			return e
 		}
+		if mode == "backfill-risk" {
+			if e = st.BackfillOrders(ctx, p.Orders); e != nil {
+				return e
+			}
+			fmt.Printf("Preserved %d order observations; refreshed initial risk without rebuilding trades\n", len(p.Orders))
+			return nil
+		}
 		rej := make([]string, len(p.Rejected))
 		for i, v := range p.Rejected {
 			rej[i] = v.Reason
 		}
-		id, n, e := st.Commit(ctx, p.SHA256, *file, p.Executions, rej)
+		id, n, e := st.Commit(ctx, p.SHA256, *file, p.Executions, rej, p.Orders)
 		if e != nil {
 			return e
 		}
@@ -152,7 +159,7 @@ func run() error {
 		loc, _ := time.LoadLocation(cfg.Import.AssumedTimezone)
 		return dailyLossReport(ctx, st, loc, *dailyLoss, *minLoss, *maxLoss, *stepLoss, *start, *end)
 	default:
-		return fmt.Errorf("unknown command %q; use serve, demo, import, enrich, backup, verify, or daily-loss-report", mode)
+		return fmt.Errorf("unknown command %q; use serve, demo, import, backfill-risk, enrich, backup, verify, or daily-loss-report", mode)
 	}
 }
 func verify(st *storage.Store) error {

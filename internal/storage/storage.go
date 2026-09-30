@@ -11,6 +11,7 @@ import (
 
 	_ "modernc.org/sqlite"
 	"tale-of-the-tape/internal/positions"
+	"tale-of-the-tape/internal/risk"
 )
 
 type Store struct {
@@ -49,6 +50,8 @@ CREATE TABLE IF NOT EXISTS round_trips(id INTEGER PRIMARY KEY, account TEXT NOT 
 CREATE INDEX IF NOT EXISTS round_trips_exit_idx ON round_trips(exit_at);
 CREATE TABLE IF NOT EXISTS round_trip_executions(round_trip_id INTEGER NOT NULL REFERENCES round_trips(id) ON DELETE CASCADE,execution_id INTEGER NOT NULL REFERENCES executions(id),quantity INTEGER,commission INTEGER,fees INTEGER,PRIMARY KEY(round_trip_id,execution_id));
 CREATE TABLE IF NOT EXISTS tags(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE,color TEXT NOT NULL DEFAULT '#58a6ff',archived INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS book_entries(id INTEGER PRIMARY KEY,ticker TEXT NOT NULL,date TEXT NOT NULL,time TEXT NOT NULL,tag_id INTEGER NOT NULL REFERENCES tags(id),url TEXT NOT NULL,created_at INTEGER NOT NULL,UNIQUE(url,tag_id));
+CREATE INDEX IF NOT EXISTS book_entries_tag_idx ON book_entries(tag_id);
 CREATE TABLE IF NOT EXISTS round_trip_tags(round_trip_id INTEGER NOT NULL REFERENCES round_trips(id) ON DELETE CASCADE,tag_id INTEGER NOT NULL REFERENCES tags(id),PRIMARY KEY(round_trip_id,tag_id));
 CREATE TABLE IF NOT EXISTS trade_notes(round_trip_id INTEGER PRIMARY KEY REFERENCES round_trips(id) ON DELETE CASCADE,note TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS day_notes(day TEXT PRIMARY KEY,note TEXT NOT NULL,updated_at INTEGER NOT NULL);
@@ -72,7 +75,7 @@ func Open(path string, busy time.Duration) (*Store, error) {
 			return nil, e
 		}
 	}
-	if _, e = db.Exec(schema); e != nil {
+	if _, e = db.Exec(schema + riskSchema); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -266,7 +269,7 @@ func fingerprint(e positions.Execution) string {
 	// source-row offsets may differ.
 	return fmt.Sprintf("%s|%s|%s|%d|%d|%d|%d", e.Account, e.Symbol, e.Action, e.Quantity, e.Price, e.At.UnixMicro(), e.Occurrence)
 }
-func (s *Store) Commit(ctx context.Context, sha, name string, execs []positions.Execution, rejected []string) (int, int, error) {
+func (s *Store) Commit(ctx context.Context, sha, name string, execs []positions.Execution, rejected []string, orderSets ...[]risk.Order) (int, int, error) {
 	tx, e := s.DB.BeginTx(ctx, nil)
 	if e != nil {
 		return 0, 0, e
@@ -274,7 +277,12 @@ func (s *Store) Commit(ctx context.Context, sha, name string, execs []positions.
 	defer tx.Rollback()
 	var exists int
 	if e = tx.QueryRowContext(ctx, "SELECT id FROM import_batches WHERE sha256=?", sha).Scan(&exists); e == nil {
-		return exists, 0, nil
+		for _, orders := range orderSets {
+			if e = saveOrdersTx(ctx, tx, orders); e != nil {
+				return 0, 0, e
+			}
+		}
+		return exists, 0, tx.Commit()
 	}
 	if e != sql.ErrNoRows {
 		return 0, 0, e
@@ -304,6 +312,11 @@ func (s *Store) Commit(ctx context.Context, sha, name string, execs []positions.
 	// have changed and there is nothing to rebuild.
 	if added > 0 {
 		if e = s.rebuildTx(ctx, tx); e != nil {
+			return 0, 0, e
+		}
+	}
+	for _, orders := range orderSets {
+		if e = saveOrdersTx(ctx, tx, orders); e != nil {
 			return 0, 0, e
 		}
 	}
@@ -506,25 +519,27 @@ func executionsTx(ctx context.Context, tx *sql.Tx) ([]positions.Execution, error
 }
 
 type Trade struct {
-	ID             int64      `json:"id"`
-	Account        string     `json:"-"`
-	Symbol         string     `json:"symbol"`
-	Direction      string     `json:"direction"`
-	EntryAt        int64      `json:"entry_at"`
-	ExitAt         int64      `json:"exit_at"`
-	EntryPrice     int64      `json:"entry_price"`
-	ExitPrice      int64      `json:"exit_price"`
-	MaxQuantity    int64      `json:"max_quantity"`
-	Entered        int64      `json:"entered"`
-	Exited         int64      `json:"exited"`
-	ExecutionCount int        `json:"execution_count"`
-	Gross          int64      `json:"gross"`
-	Commissions    int64      `json:"commissions"`
-	Fees           int64      `json:"fees"`
-	Net            int64      `json:"net"`
-	Tags           []Tag      `json:"tags"`
-	Note           string     `json:"note"`
-	Excursion      *Excursion `json:"excursion,omitempty"`
+	RiskMetrics    *risk.Metrics `json:"risk_metrics"`
+	InitialRisk    *risk.Initial `json:"initial_risk,omitempty"`
+	ID             int64         `json:"id"`
+	Account        string        `json:"-"`
+	Symbol         string        `json:"symbol"`
+	Direction      string        `json:"direction"`
+	EntryAt        int64         `json:"entry_at"`
+	ExitAt         int64         `json:"exit_at"`
+	EntryPrice     int64         `json:"entry_price"`
+	ExitPrice      int64         `json:"exit_price"`
+	MaxQuantity    int64         `json:"max_quantity"`
+	Entered        int64         `json:"entered"`
+	Exited         int64         `json:"exited"`
+	ExecutionCount int           `json:"execution_count"`
+	Gross          int64         `json:"gross"`
+	Commissions    int64         `json:"commissions"`
+	Fees           int64         `json:"fees"`
+	Net            int64         `json:"net"`
+	Tags           []Tag         `json:"tags"`
+	Note           string        `json:"note"`
+	Excursion      *Excursion    `json:"excursion,omitempty"`
 }
 
 // DailyLossTrade is a completed position that opened and closed in one
@@ -610,6 +625,19 @@ func (s *Store) Trades(ctx context.Context, start, end time.Time) ([]Trade, erro
 		if x, err := s.Excursion(ctx, t.ID); err == nil {
 			t.Excursion = &x
 		}
+		if ir, err := s.InitialRisk(ctx, t.ID); err == nil {
+			t.InitialRisk = ir
+		} else if err != sql.ErrNoRows {
+			return nil, err
+		}
+		var mfe, mae *int64
+		quality := ""
+		if t.Excursion != nil {
+			mfe = &t.Excursion.MFE
+			mae = &t.Excursion.MAE
+			quality = t.Excursion.Completeness
+		}
+		t.RiskMetrics = risk.Review(t.InitialRisk, t.Net, mfe, mae, quality)
 		out = append(out, t)
 	}
 	return out, rows.Err()
@@ -730,6 +758,7 @@ func (s *Store) tagsFor(ctx context.Context, id int64) ([]Tag, error) {
 func (s *Store) Tags(ctx context.Context) ([]Tag, error) {
 	rows, e := s.DB.QueryContext(ctx, `SELECT t.id,t.name,t.color,t.archived FROM tags t
 		WHERE EXISTS(SELECT 1 FROM round_trip_tags rt WHERE rt.tag_id=t.id)
+		OR EXISTS(SELECT 1 FROM book_entries b WHERE b.tag_id=t.id)
 		ORDER BY t.archived,t.name`)
 	if e != nil {
 		return nil, e
@@ -763,6 +792,13 @@ func (s *Store) DeleteTag(ctx context.Context, id int64) error {
 		return e
 	}
 	defer tx.Rollback()
+	var bookCount int
+	if e = tx.QueryRowContext(ctx, "SELECT count(*) FROM book_entries WHERE tag_id=?", id).Scan(&bookCount); e != nil {
+		return e
+	}
+	if bookCount > 0 {
+		return fmt.Errorf("Tag is used by %d saved chart(s); it can be renamed but cannot be deleted.", bookCount)
+	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM round_trip_tags WHERE tag_id=?", id); e != nil {
 		return e
 	}
@@ -815,7 +851,7 @@ func (s *Store) RemoveTradeTag(ctx context.Context, tradeID, tagID int64) error 
 	if _, e = tx.ExecContext(ctx, "DELETE FROM round_trip_tags WHERE round_trip_id=? AND tag_id=?", tradeID, tagID); e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM tags WHERE id=? AND NOT EXISTS(SELECT 1 FROM round_trip_tags WHERE tag_id=?)", tagID, tagID); e != nil {
+	if _, e = tx.ExecContext(ctx, "DELETE FROM tags WHERE id=? AND NOT EXISTS(SELECT 1 FROM round_trip_tags WHERE tag_id=?) AND NOT EXISTS(SELECT 1 FROM book_entries WHERE tag_id=?)", tagID, tagID, tagID); e != nil {
 		return e
 	}
 	return tx.Commit()
@@ -849,7 +885,7 @@ func (s *Store) BulkTradeTags(ctx context.Context, tradeIDs, tagIDs []int64, mod
 			}
 		}
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM tags WHERE NOT EXISTS(SELECT 1 FROM round_trip_tags WHERE tag_id=tags.id)"); e != nil {
+	if _, e = tx.ExecContext(ctx, "DELETE FROM tags WHERE NOT EXISTS(SELECT 1 FROM round_trip_tags WHERE tag_id=tags.id) AND NOT EXISTS(SELECT 1 FROM book_entries WHERE tag_id=tags.id)"); e != nil {
 		return e
 	}
 	return tx.Commit()
@@ -877,7 +913,7 @@ func (s *Store) SetTrade(ctx context.Context, id int64, note string, tags []int6
 			return e
 		}
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM tags WHERE NOT EXISTS(SELECT 1 FROM round_trip_tags WHERE tag_id=tags.id)"); e != nil {
+	if _, e = tx.ExecContext(ctx, "DELETE FROM tags WHERE NOT EXISTS(SELECT 1 FROM round_trip_tags WHERE tag_id=tags.id) AND NOT EXISTS(SELECT 1 FROM book_entries WHERE tag_id=tags.id)"); e != nil {
 		return e
 	}
 	return tx.Commit()

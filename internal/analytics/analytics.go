@@ -7,6 +7,12 @@ import (
 )
 
 type Summary struct {
+	DollarPnLQualityNumber *float64 `json:"dollar_pnl_quality_number"`
+	SQNRiskTrades          int      `json:"sqn_risk_trades"`
+	SQNMissingRiskTrades   int      `json:"sqn_missing_risk_trades"`
+	AverageR               *float64 `json:"average_r"`
+	RStandardDeviation     *float64 `json:"r_standard_deviation"`
+
 	BrokerYTD                     *float64 `json:"broker_ytd,omitempty"`
 	BrokerYTDDate                 string   `json:"broker_ytd_date,omitempty"`
 	BrokerFeesYTD                 *float64 `json:"broker_fees_ytd,omitempty"`
@@ -68,13 +74,16 @@ type Summary struct {
 
 func Calculate(trades []positions.RoundTrip, tolerance float64, minimumKelly int) Summary {
 	s := Summary{Total: len(trades)}
-	var values, winning, losing []float64
+	var values, winning, losing, rValues []float64
 	var equity, highWater float64
 	winRun, lossRun := 0, 0
 	for _, trade := range trades {
 		net := float64(trade.Net) / float64(positions.Scale)
 		s.Net += net
 		values = append(values, net)
+		if trade.InitialRisk != nil && *trade.InitialRisk > 0 {
+			rValues = append(rValues, float64(trade.Net)/float64(*trade.InitialRisk))
+		}
 		s.Gross += float64(trade.Gross) / float64(positions.Scale)
 		s.Commissions += float64(trade.Commissions) / float64(positions.Scale)
 		s.Fees += float64(trade.Fees) / float64(positions.Scale)
@@ -122,9 +131,27 @@ func Calculate(trades []positions.RoundTrip, tolerance float64, minimumKelly int
 			s.TradePnLStandardDeviation = &deviation
 			if len(values) >= 30 && deviation > 0 {
 				sqn := math.Sqrt(float64(len(values))) * s.Average / deviation
-				s.SystemQualityNumber = &sqn
+				s.DollarPnLQualityNumber = &sqn
 			}
 			s.KRatio = kRatio(values)
+		}
+	}
+	s.SQNRiskTrades = len(rValues)
+	s.SQNMissingRiskTrades = s.Total - len(rValues)
+	if len(rValues) > 0 {
+		var sumR float64
+		for _, r := range rValues {
+			sumR += r
+		}
+		meanR := sumR / float64(len(rValues))
+		s.AverageR = &meanR
+		if len(rValues) > 1 {
+			deviation := sampleStandardDeviation(rValues, meanR)
+			s.RStandardDeviation = &deviation
+			if len(rValues) >= 30 && deviation > 0 {
+				sqn := math.Sqrt(float64(len(rValues))) * meanR / deviation
+				s.SystemQualityNumber = &sqn
+			}
 		}
 	}
 	decisive := s.Wins + s.Losses

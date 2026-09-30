@@ -22,6 +22,9 @@ type Execution struct {
 	Occurrence int       `json:"-"`
 }
 type RoundTrip struct {
+	// InitialRisk is optional actual-fill opening risk in integer millionths.
+	InitialRisk *int64
+
 	Account, Symbol, Direction    string
 	Entry, Exit                   time.Time
 	EntryPrice, ExitPrice         int64
