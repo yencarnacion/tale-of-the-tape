@@ -41,7 +41,25 @@ try{
  const buckets=await fetch(base+'/api/v1/analytics/breakdowns'+range).then(r=>r.json());const tag=buckets.tag.find(t=>t.tag_id>0);
  await ev(`selectSetup(${tag.tag_id})`);await until(`document.querySelector('#r-review')?.textContent.includes('${tag.r_review.known} / ${tag.r_review.total} trades')`);
  assert.match(await ev(`document.querySelector('#r-review').textContent`),/needs 30 trades with risk/);
- await ev(`navigate('trades')`);await until(`document.querySelector('.bulk-trade')`);assert.equal(await ev(`document.querySelectorAll('.bulk-trade').length`),tag.summary.total_trades);
+ // Calendar must use the same setup cohort as dashboard and trade list.
+ await ev(`calendarMonth=new Date(2025,1,1);navigate('calendar')`);
+ await until(`document.querySelector('.day-grid')`);
+ const setupCalendar=await ev(`({net:document.querySelector('.cards .card strong').textContent,days:[...document.querySelectorAll('.day small')].map(el=>Number(el.textContent.split(' ')[0]))})`);
+ assert.equal(setupCalendar.net,new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(tag.summary.net_pnl));
+ assert.equal(setupCalendar.days.reduce((sum,count)=>sum+count,0),tag.summary.total_trades);
+ // Holding-time and outcome filters must also reach calendar requests.
+ await ev(`resetReviewFilters();cohortHolding='under_5m';cohortOutcome='loss';navigate('dashboard')`);
+ await until(`document.querySelector('#r-review')?.textContent.includes('16 / 16 trades')`);
+ const filteredDashboardNet=await ev(`[...document.querySelectorAll('.card')].find(card=>card.querySelector('label')?.textContent==='Net P&L').querySelector('strong').textContent`);
+ await ev(`navigate('calendar')`);await until(`document.querySelector('.day-grid')`);
+ assert.equal(await ev(`document.querySelector('.cards .card strong').textContent`),filteredDashboardNet);
+ assert.equal(await ev(`[...document.querySelectorAll('.day small')].reduce((sum,el)=>sum+Number(el.textContent.split(' ')[0]),0)`),16);
+ // An intersecting date range clips days while retaining the cohort.
+ await ev(`dateStart='2025-02-01';dateEnd='2025-02-02';render()`);
+ await until(`document.querySelector('.range-filter')?.textContent.includes('2025-02-01 through 2025-02-02')`);
+ assert.equal(await ev(`[...document.querySelectorAll('.day small')].reduce((sum,el)=>sum+Number(el.textContent.split(' ')[0]),0)`),2);
+ await ev(`dateEnd='2025-02-28';cohortHolding='';cohortOutcome='';reviewFilters.tag_id='${tag.tag_id}';saveReviewFilters();navigate('trades')`);
+ await until(`document.querySelector('.bulk-trade')`);assert.equal(await ev(`document.querySelectorAll('.bulk-trade').length`),tag.summary.total_trades);
  // Missing-risk cohorts must not render zero R or invent an SQN.
  await ev(`resetReviewFilters();dateStart='';dateEnd='';reviewFilters.risk_coverage='missing';saveReviewFilters();navigate('dashboard')`);
  await until(`document.querySelector('#r-review')?.textContent.includes('No recovered initial risk')`);
@@ -59,5 +77,5 @@ try{
  await new Promise(r=>setTimeout(r,300));
  assert.ok(await ev('document.documentElement.scrollWidth <= innerWidth + 1'), 'Dashboard overflows mobile viewport: '+await ev('JSON.stringify({width:innerWidth,scroll:document.documentElement.scrollWidth})'));
  assert.deepEqual(errors,[]);
- console.log('Passed: synthetic R review, filters, CSV, trade/day detail, persistence and mobile layout.');
+ console.log('Passed: synthetic R review, dashboard/calendar cohort totals, filters, CSV, trade/day detail, persistence and mobile layout.');
 }finally{socket.close();}

@@ -77,7 +77,11 @@ function dateIsInRange(date) { return (!dateStart || date >= dateStart) && (!dat
 function calendarRange(start, end) {
   const from = dateStart && dateStart > start ? dateStart : start;
   const to = dateEnd && dateEnd < end ? dateEnd : end;
-  return from > to ? '' : `start=${encodeURIComponent(from)}&end=${encodeURIComponent(to)}`;
+  if (from > to) return '';
+  const params = new URLSearchParams(query().slice(1));
+  params.set('start', from);
+  params.set('end', to);
+  return params.toString();
 }
 async function enrichRange() {
   const result = await api('/api/v1/enrichment/range' + query(), { method: 'POST' });
@@ -447,7 +451,7 @@ async function calendar() {
       html += `<div class="week-total"><span class="muted">${weekStart.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}–${date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span><strong class="${weekNet >= 0 ? 'green' : 'red'}">${money(weekNet)}</strong><small>${weekTrades} trades</small></div>`;
     }
   }
-  const rangeNote = dateStart || dateEnd ? 'Calendar totals and day drill-downs respect the selected date range.' : 'Weekly P&L uses complete Sunday–Saturday calendar weeks; boundary weeks can include adjacent-month trading days.';
+  const rangeNote = dateStart || dateEnd ? 'Calendar totals respect the selected date range and trade cohort filters.' : 'Weekly P&L uses complete Sunday–Saturday calendar weeks; boundary weeks can include adjacent-month trading days. Trade cohort filters apply to calendar totals.';
   return `${filters()}<div class="cards">${metric(`${first.toLocaleString(undefined, { month: 'long' })} P&L`, money(total), total >= 0 ? 'green' : 'red')}${metric('Trading days', green + red + scratch)}${metric('Green / red / scratch', `${green} / ${red} / ${scratch}`)}</div>${html}</div><p class="muted">${rangeNote}</p>`;
 }
 function changeMonth(amount) { calendarMonth = new Date(calendarMonth.getFullYear(), calendarMonth.getMonth() + amount, 1); render(); }
