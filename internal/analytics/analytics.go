@@ -7,6 +7,7 @@ import (
 )
 
 type Summary struct {
+	PendingCosts           int      `json:"pending_costs"`
 	DollarPnLQualityNumber *float64 `json:"dollar_pnl_quality_number"`
 	SQNRiskTrades          int      `json:"sqn_risk_trades"`
 	SQNMissingRiskTrades   int      `json:"sqn_missing_risk_trades"`

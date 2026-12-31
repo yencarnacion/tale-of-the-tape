@@ -26,7 +26,7 @@ function reviewFilterText() {
   const f = reviewFilters;
   return [f.risk_coverage && `${f.risk_coverage === 'known' ? 'Known' : 'Missing'} risk`,
     f.management && (f.management === 'adds' ? 'With later adds' : 'Without later adds'),
-    rReviewLabels[f.review], rBucketLabels[f.r_bucket], f.tag_id && 'Selected tag', f.untagged && 'Untagged'].filter(Boolean).join(' · ');
+    rReviewLabels[f.review], rBucketLabels[f.r_bucket], f.tag_id && tagFilterLabel(f.tag_id), f.with_tag && tagFilterLabel(f.with_tag), f.costs && 'Exclude pending costs', f.untagged && 'Untagged'].filter(Boolean).join(' · ');
 }
 function setRReviewFilter(key, value) {
   // A shortcut replaces the R review slice, retaining date/symbol/side filters.
@@ -34,6 +34,7 @@ function setRReviewFilter(key, value) {
   reviewFilters[key] = String(value); saveReviewFilters(); tradePage = 0; navigate('trades');
 }
 function selectSetup(tagID) {
+  reviewFilters.with_tag='';
   reviewFilters.tag_id = tagID ? String(tagID) : ''; reviewFilters.untagged = tagID ? '' : '1';
   for (const key of ['risk_coverage', 'management', 'review', 'r_bucket']) reviewFilters[key] = '';
   saveReviewFilters(); tradePage = 0; render();
@@ -125,6 +126,8 @@ async function exportRiskCSV() {
 function restoreReviewFilters() {
   try {
     const saved = JSON.parse(localStorage.getItem('tale-r-review') || '{}');
+    if (saved.costs==='statement') reviewFilters.costs='statement';
+    if (/^[1-9]\d*$/.test(saved.with_tag||'')) reviewFilters.with_tag=String(saved.with_tag);
     const allowed = { risk_coverage: ['', 'known', 'missing'], management: ['', 'adds', 'no_adds'], review: ['', ...Object.keys(rReviewLabels)], r_bucket: ['', ...Object.keys(rBucketLabels)], untagged: ['', '1'] };
     for (const [key, values] of Object.entries(allowed)) if (values.includes(saved[key])) reviewFilters[key] = saved[key];
     if (/^[1-9]\d*$/.test(saved.tag_id || '')) reviewFilters.tag_id = saved.tag_id;

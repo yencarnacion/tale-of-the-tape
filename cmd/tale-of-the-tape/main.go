@@ -89,6 +89,9 @@ func run() error {
 			return e
 		}
 		if mode == "backfill-risk" {
+			if p.Journal != nil {
+				return fmt.Errorf("use import for YTT journals")
+			}
 			if e = st.BackfillOrders(ctx, p.Orders); e != nil {
 				return e
 			}
@@ -99,7 +102,14 @@ func run() error {
 		for i, v := range p.Rejected {
 			rej[i] = v.Reason
 		}
-		id, n, e := st.Commit(ctx, p.SHA256, *file, p.Executions, rej, p.Orders)
+		check, e := st.CheckImport(ctx, p.SHA256, p.Executions, p.Journal)
+		if e != nil {
+			return e
+		}
+		if check.Reconciled > 0 {
+			return fmt.Errorf("YTT/Thinkorswim overlap: confirm account in Import → Preview on the local web page")
+		}
+		id, n, e := st.CommitImport(ctx, p.SHA256, *file, p.Executions, rej, p.Journal, false, p.Orders)
 		if e != nil {
 			return e
 		}

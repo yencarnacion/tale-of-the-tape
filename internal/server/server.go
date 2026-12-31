@@ -81,6 +81,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("/api/v1/tags", s.tags)
 	m.HandleFunc("/api/v1/tags/", s.tag)
 	m.HandleFunc("/api/v1/analytics/summary", s.summary)
+	m.HandleFunc("GET /api/v1/analytics/tags", s.tagPerformance)
 	m.HandleFunc("/api/v1/analytics/r-review", s.rReview)
 	m.HandleFunc("/api/v1/analytics/equity", s.equity)
 	m.HandleFunc("/api/v1/analytics/risk", s.riskAnalytics)
@@ -237,10 +238,21 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request) {
 		bad(w, "invalid_import", e.Error(), 400)
 		return
 	}
+	check, e := s.store.CheckImport(r.Context(), p.SHA256, p.Executions, p.Journal)
+	if e != nil {
+		bad(w, "overlap", e.Error(), 409)
+		return
+	}
 	s.mu.Lock()
+	if len(s.previews) >= 12 {
+		for k := range s.previews {
+			delete(s.previews, k)
+			break
+		}
+	}
 	s.previews[p.SHA256] = p
 	s.mu.Unlock()
-	jsonOut(w, map[string]any{"token": p.SHA256, "files": p.Files, "account": p.Account, "order_observations": len(p.Orders), "accepted_rows": p.Accepted, "skipped_rows": p.Skipped, "rejected_rows": p.Rejected, "symbols": p.Symbols, "warnings": p.Warnings, "start": p.Start, "end": p.End})
+	jsonOut(w, map[string]any{"check": check, "token": p.SHA256, "files": p.Files, "account": p.Account, "order_observations": len(p.Orders), "accepted_rows": p.Accepted, "skipped_rows": p.Skipped, "rejected_rows": p.Rejected, "symbols": p.Symbols, "warnings": p.Warnings, "start": p.Start, "end": p.End})
 }
 func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
@@ -248,8 +260,9 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Token    string `json:"token"`
-		Filename string `json:"filename"`
+		Token          string `json:"token"`
+		Filename       string `json:"filename"`
+		ConfirmOverlap bool   `json:"confirm_overlap"`
 	}
 	if e := json.NewDecoder(r.Body).Decode(&in); e != nil {
 		bad(w, "invalid_json", "Invalid JSON.", 400)
@@ -266,7 +279,16 @@ func (s *Server) commit(w http.ResponseWriter, r *http.Request) {
 	for i, v := range p.Rejected {
 		rej[i] = strings.Join(v.Raw, ",") + ": " + v.Reason
 	}
-	id, n, e := s.store.Commit(r.Context(), p.SHA256, in.Filename, p.Executions, rej, p.Orders)
+	check, e := s.store.CheckImport(r.Context(), p.SHA256, p.Executions, p.Journal)
+	if e != nil {
+		bad(w, "overlap", e.Error(), 409)
+		return
+	}
+	if check.Reconciled > 0 && !in.ConfirmOverlap {
+		bad(w, "same_account", "Confirm both sources belong to the same account.", 409)
+		return
+	}
+	id, n, e := s.store.CommitImport(r.Context(), p.SHA256, in.Filename, p.Executions, rej, p.Journal, in.ConfirmOverlap, p.Orders)
 	if e != nil {
 		bad(w, "commit_failed", e.Error(), 500)
 		return
@@ -359,6 +381,9 @@ func (s *Server) filteredTrades(r *http.Request) ([]storage.Trade, error) {
 		return nil, err
 	}
 	q := r.URL.Query()
+	if v := q.Get("costs"); v != "" && v != "statement" {
+		return nil, fmt.Errorf("invalid costs filter")
+	}
 	if err := validateReviewFilters(q); err != nil {
 		return nil, err
 	}
@@ -368,8 +393,11 @@ func (s *Server) filteredTrades(r *http.Request) ([]storage.Trade, error) {
 	if tagMode == "" {
 		tagMode = "any"
 	}
-	var out []storage.Trade
+	out := []storage.Trade{}
 	for _, trade := range trades {
+		if q.Get("costs") == "statement" && trade.YTT != nil && !trade.YTT.Statement {
+			continue
+		}
 		if !matchesReviewFilters(trade, q) {
 			continue
 		}
@@ -961,7 +989,11 @@ func (s *Server) tags(w http.ResponseWriter, r *http.Request) {
 		bad(w, "method_not_allowed", "Method not allowed.", http.StatusMethodNotAllowed)
 		return
 	}
-	x, e := s.store.Tags(r.Context())
+	list := s.store.Tags
+	if r.URL.Query().Get("catalog") == "1" {
+		list = s.store.JournalCatalog
+	}
+	x, e := list(r.Context())
 	if e != nil {
 		bad(w, "database", e.Error(), 500)
 		return
@@ -1083,6 +1115,11 @@ func (s *Server) summary(w http.ResponseWriter, r *http.Request) {
 		rr[i] = positions.RoundTrip{InitialRisk: initialRiskForAnalytics(t), Entry: time.UnixMicro(t.EntryAt), Exit: time.UnixMicro(t.ExitAt), Entered: t.Entered, Exited: t.Exited, Net: t.Net, Gross: t.Gross, Commissions: t.Commissions, Fees: t.Fees}
 	}
 	summary := analytics.Calculate(rr, s.cfg.Import.ScratchTolerance, s.cfg.Analytics.KellyMinimumSample)
+	for _, t := range ts {
+		if t.YTT != nil && !t.YTT.Statement {
+			summary.PendingCosts++
+		}
+	}
 	s.enrichSummary(r.Context(), &summary, ts)
 	end := r.URL.Query().Get("end")
 	if end == "" {
@@ -1422,7 +1459,12 @@ func (s *Server) dayNote(w http.ResponseWriter, r *http.Request) {
 			bad(w, "database", e.Error(), http.StatusInternalServerError)
 			return
 		}
-		jsonOut(w, map[string]string{"date": day, "note": note})
+		imported, e := s.store.JournalDayNote(r.Context(), day)
+		if e != nil {
+			bad(w, "database", e.Error(), 500)
+			return
+		}
+		jsonOut(w, map[string]string{"date": day, "note": note, "ytt_note": imported})
 	case http.MethodPatch:
 		var in struct {
 			Note string `json:"note"`

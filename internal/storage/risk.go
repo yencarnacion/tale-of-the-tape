@@ -101,8 +101,34 @@ func refreshRiskTx(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	rows.Close()
+	entries := map[int64]*JournalInfo{}
+	rows, err = tx.QueryContext(ctx, "SELECT j.round_trip_id,y.evidence,j.review,y.statement FROM ytt_trades j JOIN ytt_fills y ON j.opening=y.source_key")
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		var evidence, review []byte
+		var statement bool
+		if err = rows.Scan(&id, &evidence, &review, &statement); err != nil {
+			rows.Close()
+			return err
+		}
+		if entries[id], err = journalInfo(evidence, review, statement); err != nil {
+			rows.Close()
+			return err
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
 	for id, xs := range byTrade {
 		result := risk.Derive(xs, bySymbol[xs[0].Account+"\x00"+xs[0].Symbol])
+		if j := entries[id]; j != nil && result.Status == "unavailable" && result.StopPlacedAt == 0 {
+			if fallback, ok := journalRisk(xs, j.Entry); ok {
+				result = fallback
+			}
+		}
 		b, err := json.Marshal(result)
 		if err != nil {
 			return err

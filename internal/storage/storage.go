@@ -10,6 +10,7 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+	"tale-of-the-tape/internal/journalwire"
 	"tale-of-the-tape/internal/positions"
 	"tale-of-the-tape/internal/risk"
 )
@@ -75,7 +76,7 @@ func Open(path string, busy time.Duration) (*Store, error) {
 			return nil, e
 		}
 	}
-	if _, e = db.Exec(schema + riskSchema); e != nil {
+	if _, e = db.Exec(schema + riskSchema + journalSchema); e != nil {
 		db.Close()
 		return nil, e
 	}
@@ -270,6 +271,9 @@ func fingerprint(e positions.Execution) string {
 	return fmt.Sprintf("%s|%s|%s|%d|%d|%d|%d", e.Account, e.Symbol, e.Action, e.Quantity, e.Price, e.At.UnixMicro(), e.Occurrence)
 }
 func (s *Store) Commit(ctx context.Context, sha, name string, execs []positions.Execution, rejected []string, orderSets ...[]risk.Order) (int, int, error) {
+	return s.CommitImport(ctx, sha, name, execs, rejected, nil, false, orderSets...)
+}
+func (s *Store) CommitImport(ctx context.Context, sha, name string, execs []positions.Execution, rejected []string, d *journalwire.Day, confirmOverlap bool, orderSets ...[]risk.Order) (int, int, error) {
 	tx, e := s.DB.BeginTx(ctx, nil)
 	if e != nil {
 		return 0, 0, e
@@ -292,14 +296,18 @@ func (s *Store) Commit(ctx context.Context, sha, name string, execs []positions.
 		return 0, 0, e
 	}
 	id, _ := r.LastInsertId()
-	added := 0
-	for _, x := range execs {
-		res, e := tx.ExecContext(ctx, "INSERT OR IGNORE INTO executions(batch_id,account,symbol,action,quantity,price,commission,fees,executed_at,source_row,fingerprint) VALUES(?,?,?,?,?,?,?,?,?,?,?)", id, x.Account, x.Symbol, x.Action, x.Quantity, x.Price, x.Commission, x.Fees, x.At.UnixMicro(), x.Row, fingerprint(x))
-		if e != nil {
-			return 0, 0, e
-		}
-		n, _ := res.RowsAffected()
-		added += int(n)
+	p, e := prepare(ctx, tx, "", execs, d)
+	if e != nil {
+		return 0, 0, e
+	}
+	// Recheck the confirmation against the exact rows inside the write
+	// transaction, even when another browser just imported an overlapping file.
+	if p.Reconciled > 0 && !confirmOverlap {
+		return 0, 0, fmt.Errorf("overlap requires same-account confirmation in the import preview")
+	}
+	added, changed, e := p.save(ctx, tx, id, execs, d)
+	if e != nil {
+		return 0, 0, e
 	}
 	for _, v := range rejected {
 		_, e = tx.ExecContext(ctx, "INSERT INTO raw_import_rows(batch_id,reason,raw) VALUES(?,?,?)", id, "Rejected during parsing", v)
@@ -307,12 +315,19 @@ func (s *Store) Commit(ctx context.Context, sha, name string, execs []positions.
 			return 0, 0, e
 		}
 	}
-	// A different statement can contain only executions already seen in an
-	// overlapping export. With no new executions, the canonical trades cannot
-	// have changed and there is nothing to rebuild.
-	if added > 0 {
+	// A matching statement may update costs even with zero new fills.
+	// Review-only refreshes do not require a position rebuild.
+	if changed {
 		if e = s.rebuildTx(ctx, tx); e != nil {
 			return 0, 0, e
+		}
+	}
+	if d != nil {
+		if e = attachJournal(ctx, tx, d); e != nil {
+			return 0, 0, e
+		}
+		if len(orderSets) == 0 {
+			orderSets = append(orderSets, nil)
 		}
 	}
 	for _, orders := range orderSets {
@@ -353,6 +368,22 @@ func (s *Store) rebuildTx(ctx context.Context, tx *sql.Tx) error {
 	if e = rows.Err(); e != nil {
 		return e
 	}
+	costChanges := map[int64]bool{}
+	updated, err := tx.QueryContext(ctx, `SELECT e.id FROM executions e JOIN ytt_fills y ON y.execution_id=e.id JOIN round_trip_executions x ON x.execution_id=e.id GROUP BY e.id HAVING SUM(x.fees)<>e.fees OR SUM(x.commission)<>e.commission`)
+	if err != nil {
+		return err
+	}
+	for updated.Next() {
+		var id int64
+		if err = updated.Scan(&id); err != nil {
+			updated.Close()
+			return err
+		}
+		costChanges[id] = true
+	}
+	if err = updated.Err(); err != nil {
+		return err
+	}
 	matched := map[int64]bool{}
 	for _, r := range positions.Build(xs) {
 		signature := logicalExecutionSignature(r.Executions)
@@ -360,6 +391,22 @@ func (s *Store) rebuildTx(ctx context.Context, tx *sql.Tx) error {
 			rid := candidates[0]
 			existing[signature] = candidates[1:]
 			matched[rid] = true
+			// A statement can supply better costs without changing the
+			// trade identity. Reallocate reversal fees to their logical legs.
+			for _, leg := range r.Executions {
+				if _, ok := costChanges[leg.ID]; !ok {
+					continue
+				}
+				res, err := tx.ExecContext(ctx, `UPDATE round_trip_executions SET commission=?,fees=? WHERE round_trip_id=? AND execution_id=? AND (commission IS NOT ? OR fees IS NOT ?)`, leg.Commission, leg.Fees, rid, leg.ID, leg.Commission, leg.Fees)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					if _, err = tx.ExecContext(ctx, "DELETE FROM excursion_results WHERE round_trip_id=?", rid); err != nil {
+						return err
+					}
+				}
+			}
 			// Membership determines the excursion path. Keep the stable ID and
 			// attached excursion, note, and tags, while refreshing denormalized
 			// summary fields from the current position engine.
@@ -383,9 +430,15 @@ func (s *Store) rebuildTx(ctx context.Context, tx *sql.Tx) error {
 		if matched[id] {
 			continue
 		}
-		// Excursions have a restrictive foreign key rather than ON DELETE
-		// CASCADE. Remove only the result whose execution path changed; notes
-		// and tag assignments then follow the replaced round trip by cascade.
+		var protected bool
+		if e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM trade_notes WHERE round_trip_id=? UNION ALL SELECT 1 FROM round_trip_tags WHERE round_trip_id=? UNION ALL SELECT 1 FROM ytt_trades WHERE round_trip_id=?)`, id, id, id).Scan(&protected); e != nil {
+			return e
+		}
+		if protected {
+			return fmt.Errorf("import would change execution membership of reviewed trade %d; no changes saved", id)
+		}
+		// Only unannotated trades can reach this point. Invalidate the
+		// excursion only for the changed execution path.
 		if _, e = tx.ExecContext(ctx, "DELETE FROM excursion_results WHERE round_trip_id=?", id); e != nil {
 			return e
 		}
@@ -438,7 +491,7 @@ func existingRoundTripSignaturesTx(ctx context.Context, tx *sql.Tx) (map[string]
 func logicalExecutionSignature(execs []positions.Execution) string {
 	var b strings.Builder
 	for _, x := range execs {
-		fmt.Fprintf(&b, "%d:%d:%d:%d;", x.ID, x.Quantity, x.Commission, x.Fees)
+		fmt.Fprintf(&b, "%d:%d;", x.ID, x.Quantity)
 	}
 	return b.String()
 }
@@ -519,6 +572,7 @@ func executionsTx(ctx context.Context, tx *sql.Tx) ([]positions.Execution, error
 }
 
 type Trade struct {
+	YTT            *JournalInfo  `json:"ytt,omitempty"`
 	RiskMetrics    *risk.Metrics `json:"risk_metrics"`
 	InitialRisk    *risk.Initial `json:"initial_risk,omitempty"`
 	ID             int64         `json:"id"`
@@ -594,7 +648,7 @@ func (s *Store) ImportBatch(ctx context.Context, id int64) (ImportBatch, error) 
 }
 
 func (s *Store) Trades(ctx context.Context, start, end time.Time) ([]Trade, error) {
-	q := "SELECT id,account,symbol,direction,entry_at,exit_at,entry_price,exit_price,max_quantity,entered,exited,gross,commissions,fees,net,(SELECT count(*) FROM round_trip_executions x WHERE x.round_trip_id=round_trips.id) FROM round_trips"
+	q := "SELECT id,account,symbol,direction,entry_at,exit_at,entry_price,exit_price,max_quantity,entered,exited,gross,commissions,fees,net,(SELECT count(*) FROM round_trip_executions x WHERE x.round_trip_id=round_trips.id),y.evidence,y.statement,j.review FROM round_trips LEFT JOIN ytt_trades j ON j.round_trip_id=round_trips.id LEFT JOIN ytt_fills y ON y.source_key=j.opening"
 	a := []any{}
 	where := []string{}
 	if !start.IsZero() {
@@ -617,10 +671,17 @@ func (s *Store) Trades(ctx context.Context, start, end time.Time) ([]Trade, erro
 	var out []Trade
 	for rows.Next() {
 		var t Trade
-		if e = rows.Scan(&t.ID, &t.Account, &t.Symbol, &t.Direction, &t.EntryAt, &t.ExitAt, &t.EntryPrice, &t.ExitPrice, &t.MaxQuantity, &t.Entered, &t.Exited, &t.Gross, &t.Commissions, &t.Fees, &t.Net, &t.ExecutionCount); e != nil {
+		var evidence, review []byte
+		var statement sql.NullBool
+		if e = rows.Scan(&t.ID, &t.Account, &t.Symbol, &t.Direction, &t.EntryAt, &t.ExitAt, &t.EntryPrice, &t.ExitPrice, &t.MaxQuantity, &t.Entered, &t.Exited, &t.Gross, &t.Commissions, &t.Fees, &t.Net, &t.ExecutionCount, &evidence, &statement, &review); e != nil {
 			return nil, e
 		}
-		t.Tags, _ = s.tagsFor(ctx, t.ID)
+		if t.YTT, e = journalInfo(evidence, review, statement.Bool); e != nil {
+			return nil, e
+		}
+		if t.Tags, e = s.tagsFor(ctx, t.ID); e != nil {
+			return nil, e
+		}
 		_ = s.DB.QueryRowContext(ctx, "SELECT note FROM trade_notes WHERE round_trip_id=?", t.ID).Scan(&t.Note)
 		if x, err := s.Excursion(ctx, t.ID); err == nil {
 			t.Excursion = &x
@@ -756,10 +817,20 @@ func (s *Store) tagsFor(ctx context.Context, id int64) ([]Tag, error) {
 	return ts, rows.Err()
 }
 func (s *Store) Tags(ctx context.Context) ([]Tag, error) {
-	rows, e := s.DB.QueryContext(ctx, `SELECT t.id,t.name,t.color,t.archived FROM tags t
-		WHERE EXISTS(SELECT 1 FROM round_trip_tags rt WHERE rt.tag_id=t.id)
-		OR EXISTS(SELECT 1 FROM book_entries b WHERE b.tag_id=t.id)
-		ORDER BY t.archived,t.name`)
+	return s.listTags(ctx, false)
+}
+
+// JournalCatalog also includes active definitions that have no assignments yet.
+func (s *Store) JournalCatalog(ctx context.Context) ([]Tag, error) {
+	return s.listTags(ctx, true)
+}
+func (s *Store) listTags(ctx context.Context, catalog bool) ([]Tag, error) {
+	where := `EXISTS(SELECT 1 FROM round_trip_tags rt WHERE rt.tag_id=t.id)
+		OR EXISTS(SELECT 1 FROM book_entries b WHERE b.tag_id=t.id)`
+	if catalog {
+		where = "t.archived=0"
+	}
+	rows, e := s.DB.QueryContext(ctx, `SELECT t.id,t.name,t.color,t.archived FROM tags t WHERE `+where+` ORDER BY t.archived,t.name`)
 	if e != nil {
 		return nil, e
 	}

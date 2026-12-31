@@ -1,7 +1,7 @@
 # Tale of the Tape
 
 A private, local Go/SQLite day-trading review journal for U.S. equities. It
-imports Thinkorswim transaction CSVs (or ZIP archives), reconstructs canonical
+imports Yamir Trading Tools (YTT) journal ZIPs and Thinkorswim statements, reconstructs canonical
 flat-to-flat trades, and serves an embedded browser UI on loopback only.
 
 ## Start
@@ -24,6 +24,53 @@ descriptions such as `BOT +500 IBIT @50.10` and `SOLD -500 IBIT @50.40`.
 Options and non-trade rows are retained as rejected/skipped import diagnostics;
 they are never interpreted as equities. ZIP archives of many statements are
 accepted and deduplicated by file SHA-256 and stable execution fingerprints.
+
+## YTT journals and tag performance
+
+Start Tale with `./go.sh`. In the YTT journal select a New York session,
+choose **+ Tags** for each trade and use **Export day to Tale**. With both
+apps open, **Refresh Tale tags** in YTT pulls active tag suggestions from
+this Mac. Statements and market-data subscriptions are optional for tagging.
+
+1. In **Import**, select the private journal ZIP, then **Preview**. Check
+   closed and open trades, gross P&L, reviews and matched executions.
+2. **Commit import** adds missing fills and attaches reviews. The same
+   ZIP is safe to import again. A later full-day export can extend an
+   earlier one after a position closes. Original Tale notes and assignments
+   stay intact. Journal trade and day notes have a separate revision history.
+   Names are matched ignoring case and extra spaces. Existing Tale colors
+   are preserved. Re-import is additive. Remove an unwanted tag in Tale too.
+3. In [Tag stats](http://127.0.0.1:3000/#tags) choose dates and **Apply**.
+   Search narrows the list of tags. **Focus** selects a setup for the whole
+   page. Use **And** for a second tag. Expand **Monthly results** to compare
+   periods. Click a tag to inspect its trades. Clear the cohort to start over.
+
+Each flat-to-flat intraday position counts once in the total and once per
+assigned tag. Open positions are excluded. Tag rows can overlap and should
+not be summed. Win rate divides wins by all closed trades, including
+scratches (default ±$0.01). EV per trade is the historical mean after
+recorded costs. Decisive EV and profit factor exclude scratches. Profit
+factor is winning dollars divided by absolute losing dollars. No losses
+leaves that ratio undefined. **EV without** uses the rest of the selection.
+The 95% Wilson range describes sampling uncertainty under independence.
+Trades from a single session may be related. Check trade and day counts
+before drawing conclusions. Avoid outcome filters when estimating a setup.
+
+YTT results are provisional until matched to a statement. Use **Exclude
+unreconciled YTT trades** for statement-only analysis. To reconcile, import
+the matching Thinkorswim statement in either order. Confirm account ownership
+in the preview. Each overlapping symbol and New York date must have matching
+ordered fills, including side, quantity, price and time to the second.
+Disagreements stop the import. Correct the source before trying again.
+Statement costs take precedence. Recalculate MFE/MAE when changed costs
+invalidate a cached excursion. Plans appear separately from initial risk.
+Average R uses only trades with qualifying stop evidence. Only a recorded
+original working stop can supply YTT risk when statement evidence is missing.
+
+The CLI also accepts `./go.sh import -file path/to/ytt-journal-YYYY-MM-DD.zip`
+for imports without new cross-source matches. Use the local preview for
+matches requiring confirmation. Treat archives as private. Keep the shared
+`internal/journalwire/wire.go` contract compatible with the YTT repository.
 
 ## Data and privacy
 

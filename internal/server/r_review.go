@@ -37,6 +37,11 @@ func validateReviewFilters(q url.Values) error {
 			return fmt.Errorf("invalid %s filter", key)
 		}
 	}
+	if v := q.Get("with_tag"); v != "" {
+		if id, err := strconv.ParseInt(v, 10, 64); err != nil || id < 1 {
+			return fmt.Errorf("invalid companion tag")
+		}
+	}
 	if v := q.Get("tag_id"); v != "" {
 		id, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || id < 1 {
@@ -67,15 +72,17 @@ func matchesReviewFilters(t storage.Trade, q url.Values) bool {
 	if q.Get("untagged") == "1" && len(t.Tags) > 0 {
 		return false
 	}
-	if id := q.Get("tag_id"); id != "" {
-		matched := false
-		for _, tag := range t.Tags {
-			if strconv.FormatInt(tag.ID, 10) == id {
-				matched = true
+	for _, filter := range []string{"tag_id", "with_tag"} {
+		if id := q.Get(filter); id != "" {
+			matched := false
+			for _, tag := range t.Tags {
+				if strconv.FormatInt(tag.ID, 10) == id {
+					matched = true
+				}
 			}
-		}
-		if !matched {
-			return false
+			if !matched {
+				return false
+			}
 		}
 	}
 	return true

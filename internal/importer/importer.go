@@ -16,11 +16,13 @@ import (
 	"time"
 
 	"tale-of-the-tape/internal/importer/thinkorswim"
+	"tale-of-the-tape/internal/journalwire"
 	"tale-of-the-tape/internal/positions"
 	"tale-of-the-tape/internal/risk"
 )
 
 type Preview struct {
+	Journal    *journalwire.Day       `json:"-"`
 	Orders     []risk.Order           `json:"orders"`
 	SHA256     string                 `json:"sha256"`
 	Files      int                    `json:"files"`
@@ -57,6 +59,30 @@ func ParseBytes(name string, b []byte, loc *time.Location) (Preview, error) {
 		z, e := zip.NewReader(bytes.NewReader(b), int64(len(b)))
 		if e != nil {
 			return p, fmt.Errorf("read zip: %w", e)
+		}
+		if d, ok, err := journalwire.Decode(z); ok {
+			if err != nil {
+				return p, err
+			}
+			p.Journal = &d
+			p.Executions = JournalExecutions(d)
+			p.Files = 1
+			p.Accepted = len(p.Executions)
+			seen := map[string]bool{}
+			for _, x := range p.Executions {
+				if p.Start.IsZero() {
+					p.Start = x.At
+				}
+				p.End = x.At
+				if !seen[x.Symbol] {
+					p.Symbols = append(p.Symbols, x.Symbol)
+					seen[x.Symbol] = true
+				}
+			}
+			if d.Mode != "" && d.Mode != "live" {
+				p.Warnings = append(p.Warnings, "Non-live journal: "+d.Mode)
+			}
+			return p, nil
 		}
 		for _, f := range z.File {
 			if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".csv") {
@@ -163,4 +189,21 @@ func brokerMoney(value string) (int64, error) {
 		f = -f
 	}
 	return int64(math.Round(f * float64(positions.Scale))), nil
+}
+
+func JournalExecutions(d journalwire.Day) []positions.Execution {
+	xs := make([]positions.Execution, len(d.Fills))
+	seen := map[string]int{}
+	for i, f := range d.Fills {
+		x := positions.Execution{Account: "ytt:" + d.Mode + ":" + d.Scope, Symbol: f.Symbol, At: time.UnixMicro(f.At).UTC(), Action: "buy", Quantity: f.Quantity, Price: f.Price, Commission: f.Commission, Fees: f.Fees, Row: i + 1}
+		if x.Quantity < 0 {
+			x.Action = "sell"
+			x.Quantity = -x.Quantity
+		}
+		id := fmt.Sprintf("%s|%s|%d|%d|%d", x.Symbol, x.Action, x.Quantity, x.Price, f.At)
+		seen[id]++
+		x.Occurrence = seen[id]
+		xs[i] = x
+	}
+	return xs
 }
